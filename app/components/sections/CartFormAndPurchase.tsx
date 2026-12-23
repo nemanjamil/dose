@@ -87,6 +87,7 @@ export default function CartFormAndPurchase() {
     const result = await sendOrderEmail({
       delivery: deliveryData!,
       items: items.map((item) => ({
+        id: item.id,
         name: item.name,
         price: item.price,
         quantity: item.quantity,

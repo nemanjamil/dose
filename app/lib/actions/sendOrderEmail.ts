@@ -1,9 +1,16 @@
 "use server";
 
 import { createMailTransporter } from "./mailer";
+import { createClient } from "@/utils/supabase/server";
 import { DeliveryFormData } from "@/app/components/sections/DeliveryForm";
+import {
+  buildCompanyOrderHtml,
+  buildCustomerOrderHtml,
+  OrderEmailItem,
+} from "@/app/lib/orderEmailHtml";
 
 interface OrderItem {
+  id: string; // cart item id, e.g. "product-4"
   name: string;
   price: number;
   quantity: number;
@@ -15,49 +22,57 @@ interface SendOrderEmailParams {
   total: number;
 }
 
+// Cart ids look like "product-4"; the database id is the number.
+const toProductCode = (cartId: string) => cartId.replace(/^product-/, "");
+
+/**
+ * Colors are read from the database (not from the cart) so the email is
+ * correct even for carts saved in the browser before color was tracked.
+ */
+async function getProductColors(codes: string[]): Promise<Map<string, string>> {
+  const colors = new Map<string, string>();
+  const ids = codes.map(Number).filter((id) => Number.isInteger(id));
+  if (ids.length === 0) return colors;
+
+  try {
+    const client = await createClient();
+    const { data, error } = await client
+      .from("products")
+      .select("id, color")
+      .in("id", ids);
+
+    if (error) throw error;
+    for (const row of data ?? []) {
+      colors.set(String(row.id), (row.color ?? "").trim());
+    }
+  } catch (error) {
+    // Do not block the order if the lookup fails - the email goes out without color.
+    console.error("❌ Order email color lookup error:", error);
+  }
+
+  return colors;
+}
+
 export async function sendOrderEmail({ delivery, items, total }: SendOrderEmailParams) {
   try {
     const transporter = createMailTransporter();
 
-    const itemsHtml = items
-      .map(
-        (item) =>
-          `<tr>
-            <td style="padding:8px;border-bottom:1px solid #eee;">${item.name}</td>
-            <td style="padding:8px;border-bottom:1px solid #eee;text-align:center;">${item.quantity}</td>
-            <td style="padding:8px;border-bottom:1px solid #eee;text-align:right;">${(item.price * item.quantity).toFixed(2)} RSD</td>
-          </tr>`
-      )
-      .join("");
+    const codes = items.map((item) => toProductCode(item.id));
+    const colors = await getProductColors(codes);
+    const emailItems: OrderEmailItem[] = items.map((item, index) => ({
+      code: codes[index],
+      name: item.name,
+      color: colors.get(codes[index]) ?? "",
+      price: item.price,
+      quantity: item.quantity,
+    }));
 
     // Email to company
     await transporter.sendMail({
       from: process.env.NEXT_EMAIL,
       to: process.env.NEXT_EMAIL,
       subject: `Nova porudžbina - ${delivery.firstName} ${delivery.lastName}`,
-      html: `
-        <h2>Nova porudžbina</h2>
-        <h3>Podaci o dostavi</h3>
-        <p><strong>Ime:</strong> ${delivery.firstName} ${delivery.lastName}</p>
-        <p><strong>Email:</strong> ${delivery.email}</p>
-        <p><strong>Telefon:</strong> ${delivery.phone}</p>
-        <p><strong>Adresa:</strong> ${delivery.address}${delivery.apartment ? ", " + delivery.apartment : ""}</p>
-        <p><strong>Grad:</strong> ${delivery.postalCode} ${delivery.city}</p>
-        <p><strong>Zemlja:</strong> ${delivery.country}</p>
-        <h3>Poručeni proizvodi</h3>
-        <table style="width:100%;border-collapse:collapse;">
-          <thead>
-            <tr>
-              <th style="padding:8px;text-align:left;border-bottom:2px solid #ccc;">Proizvod</th>
-              <th style="padding:8px;text-align:center;border-bottom:2px solid #ccc;">Kol.</th>
-              <th style="padding:8px;text-align:right;border-bottom:2px solid #ccc;">Cena</th>
-            </tr>
-          </thead>
-          <tbody>${itemsHtml}</tbody>
-        </table>
-        <p style="margin-top:16px;font-size:18px;"><strong>Ukupno: ${total.toFixed(2)} RSD</strong></p>
-        <p><strong>Način plaćanja:</strong> Pouzećem</p>
-      `,
+      html: buildCompanyOrderHtml(delivery, emailItems, total),
       replyTo: delivery.email,
     });
 
@@ -66,25 +81,7 @@ export async function sendOrderEmail({ delivery, items, total }: SendOrderEmailP
       from: process.env.NEXT_EMAIL,
       to: delivery.email,
       subject: "Potvrda porudžbine - Dose",
-      html: `
-        <h2>Hvala na porudžbini, ${delivery.firstName}!</h2>
-        <p>Vaša porudžbina je uspešno primljena. Kontaktiraćemo vas uskoro radi potvrde dostave.</p>
-        <h3>Detalji porudžbine</h3>
-        <table style="width:100%;border-collapse:collapse;">
-          <thead>
-            <tr>
-              <th style="padding:8px;text-align:left;border-bottom:2px solid #ccc;">Proizvod</th>
-              <th style="padding:8px;text-align:center;border-bottom:2px solid #ccc;">Kol.</th>
-              <th style="padding:8px;text-align:right;border-bottom:2px solid #ccc;">Cena</th>
-            </tr>
-          </thead>
-          <tbody>${itemsHtml}</tbody>
-        </table>
-        <p style="margin-top:16px;font-size:18px;"><strong>Ukupno: ${total.toFixed(2)} RSD</strong></p>
-        <p><strong>Način plaćanja:</strong> Pouzećem</p>
-        <br/>
-        <p>Srdačan pozdrav,<br/>Dose Tim</p>
-      `,
+      html: buildCustomerOrderHtml(delivery, emailItems, total),
     });
 
     return { success: true };
